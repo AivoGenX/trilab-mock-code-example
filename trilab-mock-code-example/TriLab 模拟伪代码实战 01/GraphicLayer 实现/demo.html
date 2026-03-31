@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>GraphicLayer 基于 Three.js 实现 - 智慧城市传感器监控系统演示</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: 'Microsoft YaHei', sans-serif; }
+        #info {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            background: rgba(0,0,0,0.7);
+            color: white;
+            padding: 10px 15px;
+            border-radius: 8px;
+            pointer-events: none;
+            z-index: 10;
+            backdrop-filter: blur(5px);
+            font-size: 14px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.3);
+            border-left: 4px solid #00aaff;
+        }
+        #controls {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            background: rgba(0,0,0,0.7);
+            padding: 12px 20px;
+            border-radius: 8px;
+            color: white;
+            display: flex;
+            gap: 12px;
+            z-index: 20;
+            backdrop-filter: blur(5px);
+            font-size: 14px;
+            pointer-events: auto;
+            font-family: monospace;
+        }
+        button {
+            background: #00aaff;
+            border: none;
+            color: white;
+            padding: 6px 12px;
+            border-radius: 4px;
+            cursor: pointer;
+            font-weight: bold;
+            transition: 0.2s;
+        }
+        button:hover {
+            background: #0088cc;
+        }
+        .status {
+            background: #333;
+            padding: 6px 12px;
+            border-radius: 4px;
+            font-size: 12px;
+        }
+        #click-result {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            background: rgba(0,0,0,0.8);
+            color: #ffaa66;
+            padding: 12px 18px;
+            border-radius: 8px;
+            font-size: 14px;
+            max-width: 280px;
+            pointer-events: none;
+            z-index: 10;
+            border-right: 3px solid #ffaa66;
+            font-family: monospace;
+        }
+        @media (max-width: 600px) {
+            #controls, #click-result { font-size: 10px; padding: 6px 10px; }
+            button { padding: 4px 8px; }
+        }
+    </style>
+</head>
+<body>
+    <div id="info">
+        🧠 GraphicLayer 演示 | 智慧城市传感器监控 (500个动态点) | 点击图形查看详情
+    </div>
+    <div id="controls">
+        <span class="status">📍 图层样式: <span id="style-indicator">动态颜色(空气质量)</span></span>
+        <button id="locate-layer">🎯 定位整个图层</button>
+        <button id="random-update">🔄 随机更新数据</button>
+        <button id="toggle-edit">✏️ 编辑模式(拖拽点)</button>
+    </div>
+    <div id="click-result">
+        💡 点击传感器: 暂无
+    </div>
+
+    <!-- 引入 Three.js 核心库及扩展 -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.128.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.128.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+
+        // ---------- 1. 基础辅助类: 事件发射器 (模拟BaseClass的事件能力) ----------
+        class EventEmitter {
+            constructor() {
+                this._events = {};
+            }
+            on(event, callback) {
+                if (!this._events[event]) this._events[event] = [];
+                this._events[event].push(callback);
+                return this;
+            }
+            off(event, callback) {
+                if (!this._events[event]) return;
+                if (!callback) this._events[event] = [];
+                else this._events[event] = this._events[event].filter(cb => cb !== callback);
+                return this;
+            }
+            emit(event, data) {
+                if (!this._events[event]) return;
+                this._events[event].forEach(cb => cb(data));
+            }
+        }
+
+        // ---------- 2. 图形基类 (模拟 Graphic 对象) ----------
+        class BaseGraphic extends EventEmitter {
+            constructor(id, position, properties = {}) {
+                super();
+                this.id = id;
+                this.uuid = id;
+                this.position = new THREE.Vector3(position.x, position.y, position.z);
+                this.properties = properties;
+                this._mesh = null;      // Three.js 物体
+                this._label = null;     // CSS2D 文本标签
+                this._symbolStyle = {};  // 存储样式
+            }
+            setSymbol(style) {
+                this._symbolStyle = { ...this._symbolStyle, ...style };
+                this.updateVisual(); // 子类实现
+            }
+            updateVisual() { /* 由子类实现 */ }
+            getPosition() { return this.position.clone(); }
+            setPosition(pos) { this.position.copy(pos); if(this._mesh) this._mesh.position.copy(this.position); if(this._label) this._label.position.copy(this.position); }
+            getProperties() { return this.properties; }
+            updateProperty(key, value) { this.properties[key] = value; this.updateVisual(); }
+            dispose() { if(this._mesh) this._mesh.parent?.remove(this._mesh); if(this._label) this._label.parent?.remove(this._label); }
+        }
+
+        // 点图形实现 (使用小球体 + CSS2D文字)
+        class PointGraphic extends BaseGraphic {
+            constructor(id, position, properties, baseStyle = {}) {
+                super(id, position, properties);
+                this.baseStyle = { color: 0x3399ff, size: 0.5, ...baseStyle };
+                this._createMesh();
+                this._createLabel();
+                this.updateVisual();
+            }
+            _createMesh() {
+                const geometry = new THREE.SphereGeometry(0.4, 24, 16);
+                const material = new THREE.MeshStandardMaterial({ color: this.baseStyle.color, emissive: 0x112233 });
+                this._mesh = new THREE.Mesh(geometry, material);
+                this._mesh.userData = { graphicId: this.id, type: 'point' };
+                this._mesh.position.copy(this.position);
+            }
+            _createLabel() {
+                const div = document.createElement('div');
+                div.textContent = `📡 ${this.properties.name || '传感器'}\n${this.properties.aqi || '--'}`;
+                div.style.backgroundColor = 'rgba(0,0,0,0.7)';
+                div.style.color = '#fff';
+                div.style.fontSize = '12px';
+                div.style.padding = '2px 6px';
+                div.style.borderRadius = '12px';
+                div.style.border = '1px solid #aaa';
+                div.style.whiteSpace = 'pre';
+                div.style.fontFamily = 'monospace';
+                div.style.pointerEvents = 'none';
+                this._label = new CSS2DObject(div);
+                this._label.position.copy(this.position);
+            }
+            updateVisual() {
+                if (!this._mesh) return;
+                // 根据空气质量指数 (aqi) 动态颜色: 优(绿) -> 良(蓝) -> 轻污(橙) -> 重污(红)
+                const aqi = this.properties.aqi || 50;
+                let color;
+                if (aqi <= 50) color = 0x44cc44;
+                else if (aqi <= 100) color = 0x88aa44;
+                else if (aqi <= 150) color = 0xcc8844;
+                else if (aqi <= 200) color = 0xcc6644;
+                else color = 0xcc4444;
+                this._mesh.material.color.setHex(color);
+                // 更新标签文字
+                if (this._label && this._label.element) {
+                    this._label.element.textContent = `📡 ${this.properties.name || '传感器'}\nAQI:${aqi}`;
+                    // 根据值改变边框色
+                    this._label.element.style.borderColor = `#${color.toString(16)}`;
+                }
+                // 大小动态变化: 污染越重稍大 (突出)
+                const scale = 0.8 + Math.min(0.8, aqi / 200);
+                this._mesh.scale.set(scale, scale, scale);
+            }
+            getMesh() { return this._mesh; }
+            getLabel() { return this._label; }
+        }
+
+        // ---------- 3. GraphicLayer 核心类 (继承 THREE.Group, 整合事件/样式/定位) ----------
+        class GraphicLayer extends EventEmitter {
+            constructor(options = {}) {
+                super();
+                this.group = new THREE.Group();      // Three.js 组，容纳所有图形Mesh
+                this.labelGroup = new THREE.Group(); // CSS2DRenderer 独立组
+                this.graphics = new Map();            // id -> graphic实例
+                this.options = {
+                    enablePick: true,
+                    symbol: { point: { size: 0.5, color: '#3399ff' } },
+                    ...options
+                };
+                this._editMode = false;
+                this._draggingGraphic = null;
+                this._raycaster = new THREE.Raycaster();
+                this._plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+                this._dragStartPos = new THREE.Vector2();
+                
+                // 绑定交互事件 (由外部scene调用raycast)
+                this._onClickCallback = this._handleClick.bind(this);
+                this._onHoverCallback = this._handleHover.bind(this);
+                this._onDragStartCallback = this._handleDragStart.bind(this);
+                this._onDragMoveCallback = this._handleDragMove.bind(this);
+                this._onDragEndCallback = this._handleDragEnd.bind(this);
+            }
+            
+            // 添加到场景
+            addToScene(scene, css2DRendererDomElement) {
+                scene.add(this.group);
+                if(css2DRendererDomElement) {
+                    // CSS2DRenderer 通常需要一个独立容器或直接添加到scene类似，但CSS2DRenderer有自己的domElement，我们把labelGroup添加到scene即可
+                    // 实际CSS2DObject需要添加到CSS2DRenderer管理的场景中，简单起见添加到同一个scene
+                    scene.add(this.labelGroup);
+                } else {
+                    scene.add(this.labelGroup);
+                }
+            }
+            
+            // 添加图形
+            addGraphic(graphic) {
+                if (this.graphics.has(graphic.id)) return;
+                this.graphics.set(graphic.id, graphic);
+                if (graphic.getMesh()) this.group.add(graphic.getMesh());
+                if (graphic.getLabel()) this.labelGroup.add(graphic.getLabel());
+                this.emit('graphic-added', { graphic });
+            }
+            
+            // 移除图形
+            removeGraphic(id) {
+                const graphic = this.graphics.get(id);
+                if (graphic) {
+                    graphic.dispose();
+                    this.graphics.delete(id);
+                    this.emit('graphic-removed', { id });
+                }
+            }
+            
+            // 批量更新样式 (图层级样式)
+            setSymbol(style) {
+                this.options.symbol = { ...this.options.symbol, ...style };
+                // 通知所有图形更新 (按需)
+                this.graphics.forEach(graphic => {
+                    if (graphic.setSymbol) graphic.setSymbol(this.options.symbol.point || {});
+                });
+            }
+            
+            // 定位到整个图层 (基于所有图形的包围盒)
+            locateLayer(camera, controls, duration = 800, padding = 1.2) {
+                if (this.graphics.size === 0) return;
+                const bbox = new THREE.Box3();
+                this.graphics.forEach(g => {
+                    if (g.getMesh()) bbox.expandByPoint(g.getMesh().position);
+                });
+                if (bbox.isEmpty()) return;
+                const center = bbox.getCenter(new THREE.Vector3());
+                const size = bbox.getSize(new THREE.Vector3());
+                const maxDim = Math.max(size.x, size.y, size.z) * padding;
+                const fov = camera.fov * (Math.PI / 180);
+                let distance = maxDim / (2 * Math.tan(fov / 2));
+                distance = Math.max(distance, 5);
+                const targetPos = new THREE.Vector3(center.x, center.y, center.z + distance);
+                this._animateCamera(camera, controls, targetPos, center, duration);
+                this.emit('layer-located', { center, distance });
+            }
+            
+            // 定位到单个图形
+            locateGraphic(graphicId, camera, controls, duration = 600, padding = 50) {
+                const graphic = this.graphics.get(graphicId);
+                if (!graphic || !graphic.getMesh()) return;
+                const pos = graphic.getMesh().position.clone();
+                const offset = new THREE.Vector3(2, 2, 5);
+                const targetPos = pos.clone().add(offset);
+                this._animateCamera(camera, controls, targetPos, pos, duration);
+                this.emit('graphic-located', { graphicId });
+            }
+            
+            _animateCamera(camera, controls, targetPos, targetLookAt, duration) {
+                const startPos = camera.position.clone();
+                const startTarget = controls.target.clone();
+                const startTime = performance.now();
+                const animate = (now) => {
+                    const t = Math.min(1, (now - startTime) / duration);
+                    const ease = 1 - Math.pow(1 - t, 3);
+                    camera.position.lerpVectors(startPos, targetPos, ease);
+                    controls.target.lerpVectors(startTarget, targetLookAt, ease);
+                    controls.update();
+                    if (t < 1) requestAnimationFrame(animate);
+                };
+                requestAnimationFrame(animate);
+            }
+            
+            // 交互: 拾取 (在外部render循环中调用)
+            raycast(mouse, camera, domElement) {
+                if (!this.options.enablePick) return null;
+                const rect = domElement.getBoundingClientRect();
+                const x = ((mouse.x - rect.left) / rect.width) * 2 - 1;
+                const y = -((mouse.y - rect.top) / rect.height) * 2 + 1;
+                this._raycaster.setFromCamera(new THREE.Vector2(x, y), camera);
+                const intersects = this._raycaster.intersectObjects(this.group.children, true);
+                if (intersects.length > 0) {
+                    let hit = intersects[0];
+                    while (hit.object && !hit.object.userData?.graphicId) hit = hit.parent ? { object: hit.parent } : null;
+                    if (hit && hit.object.userData?.graphicId) {
+                        const graphic = this.graphics.get(hit.object.userData.graphicId);
+                        return graphic;
+                    }
+                }
+                return null;
+            }
+            
+            _handleClick(mouse, camera, domElement) {
+                const graphic = this.raycast(mouse, camera, domElement);
+                if (graphic) {
+                    this.emit('click', { graphic, position: graphic.getPosition() });
+                }
+            }
+            _handleHover(mouse, camera, domElement) {
+                const graphic = this.raycast(mouse, camera, domElement);
+                if (graphic) {
+                    this.emit('hover', { graphic });
+                }
+            }
+            
+            // 编辑模式简易拖拽实现 (基于平面移动)
+            enableEditMode(enable, camera, domElement) {
+                this._editMode = enable;
+                if (enable) {
+                    // 添加全局事件监听
+                    domElement.addEventListener('mousedown', this._onDragStartCallback);
+                    window.addEventListener('mousemove', this._onDragMoveCallback);
+                    window.addEventListener('mouseup', this._onDragEndCallback);
+                } else {
+                    domElement.removeEventListener('mousedown', this._onDragStartCallback);
+                    window.removeEventListener('mousemove', this._onDragMoveCallback);
+                    window.removeEventListener('mouseup', this._onDragEndCallback);
+                    if (this._draggingGraphic) this._draggingGraphic = null;
+                }
+            }
+            
+            _handleDragStart(event) {
+                if (!this._editMode) return;
+                // 需要知道点击的graphic，但拖拽依赖raycaster，简化: 使用全局记录选中，实际需要鼠标按下拾取
+                // 这里为演示简易实现: 通过raycast获取当前点击graphic, 但是event需要mouse坐标
+                // 外部调用时传入mouse坐标，我们改为在addToScene时绑定事件，为简洁实现，我们在外面统一控制
+                // 由于代码结构，我们在主循环中统一将交互传给layer，这里暴露接口供外部调用
+            }
+            _handleDragMove(event) {}
+            _handleDragEnd(event) {}
+            
+            // 更实用的编辑: 提供方法让外部调用 startEditGraphic 并移动
+            startEditGraphic(graphicId, camera, domElement) {
+                if (!this._editMode) return;
+                const graphic = this.graphics.get(graphicId);
+                if (!graphic) return;
+                // 简单拖拽通过外部OrbitControls冲突？演示中暂不实现完整拖拽，仅示意功能
+                alert(`编辑模式已启动，可拖拽图形ID: ${graphicId} (完整拖拽逻辑可扩展，本演示略)`);
+            }
+            
+            // 批量更新图形属性 (演示动态更新)
+            updateAllGraphics(updater) {
+                this.graphics.forEach((graphic, id) => {
+                    updater(graphic, id);
+                    graphic.updateVisual();
+                });
+                this.emit('batch-updated');
+            }
+            
+            // 清理
+            dispose() {
+                this.graphics.forEach(g => g.dispose());
+                this.graphics.clear();
+                this.group.clear();
+                this.labelGroup.clear();
+            }
+        }
+        
+        // ---------- 4. 实际应用: 智慧城市传感器演示 ----------
+        async function init() {
+            const scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x050b1a);
+            scene.fog = new THREE.FogExp2(0x050b1a, 0.003);
+            
+            const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(20, 15, 25);
+            camera.lookAt(0, 0, 0);
+            
+            const renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            document.body.appendChild(renderer.domElement);
+            
+            // CSS2渲染文字标签
+            const labelRenderer = new CSS2DRenderer();
+            labelRenderer.setSize(window.innerWidth, window.innerHeight);
+            labelRenderer.domElement.style.position = 'absolute';
+            labelRenderer.domElement.style.top = '0px';
+            labelRenderer.domElement.style.left = '0px';
+            labelRenderer.domElement.style.pointerEvents = 'none';
+            document.body.appendChild(labelRenderer.domElement);
+            
+            const controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+            controls.zoomSpeed = 1.2;
+            
+            // 辅助元素: 地面网格和光照
+            const gridHelper = new THREE.GridHelper(50, 20, 0x88aaff, 0x335588);
+            gridHelper.position.y = -1.5;
+            scene.add(gridHelper);
+            const ambientLight = new THREE.AmbientLight(0x404060);
+            scene.add(ambientLight);
+            const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+            dirLight.position.set(5, 10, 7);
+            dirLight.castShadow = true;
+            scene.add(dirLight);
+            const backLight = new THREE.PointLight(0x4466cc, 0.3);
+            backLight.position.set(-3, 2, -4);
+            scene.add(backLight);
+            
+            // 创建 GraphicLayer
+            const sensorLayer = new GraphicLayer({
+                enablePick: true,
+                symbol: { point: { size: 0.5, color: '#44aa44' } }
+            });
+            sensorLayer.addToScene(scene, labelRenderer.domElement);
+            
+            // 生成500个随机传感器数据
+            const sensorNames = ['PM2.5', '温湿度', 'CO2', '噪声', 'VOC'];
+            const colorsMap = ['#44cc44', '#88aa44', '#cc8844', '#cc6644', '#cc4444'];
+            for (let i = 0; i < 500; i++) {
+                const angle = Math.random() * Math.PI * 2;
+                const radius = 12 * Math.sqrt(Math.random());
+                const x = Math.cos(angle) * radius;
+                const z = Math.sin(angle) * radius;
+                const y = Math.sin(angle * 3) * 1.2 + Math.random() * 1.5;
+                const aqi = Math.floor(Math.random() * 250);
+                const properties = {
+                    name: `${sensorNames[i % sensorNames.length]}_${i}`,
+                    aqi: aqi,
+                    type: 'environment',
+                    timestamp: Date.now()
+                };
+                const graphic = new PointGraphic(`sensor_${i}`, new THREE.Vector3(x, y, z), properties, { color: 0x3399ff });
+                sensorLayer.addGraphic(graphic);
+            }
+            
+            // 交互事件绑定 (鼠标点击拾取)
+            const raycasterMouse = new THREE.Vector2();
+            renderer.domElement.addEventListener('click', (event) => {
+                raycasterMouse.x = event.clientX;
+                raycasterMouse.y = event.clientY;
+                sensorLayer._handleClick(raycasterMouse, camera, renderer.domElement);
+            });
+            renderer.domElement.addEventListener('mousemove', (event) => {
+                raycasterMouse.x = event.clientX;
+                raycasterMouse.y = event.clientY;
+                sensorLayer._handleHover(raycasterMouse, camera, renderer.domElement);
+            });
+            
+            // 图层点击显示详情
+            sensorLayer.on('click', (data) => {
+                const graphic = data.graphic;
+                const props = graphic.getProperties();
+                const pos = graphic.getPosition();
+                document.getElementById('click-result').innerHTML = `
+                    🔍 传感器: ${props.name}<br>
+                    📊 空气质量指数: ${props.aqi}<br>
+                    📍 位置: (${pos.x.toFixed(1)}, ${pos.y.toFixed(1)}, ${pos.z.toFixed(1)})<br>
+                    🕒 最后更新: ${new Date().toLocaleTimeString()}
+                `;
+                // 临时高亮效果
+                if(graphic.getMesh()) graphic.getMesh().material.emissiveIntensity = 0.5;
+                setTimeout(() => { if(graphic.getMesh()) graphic.getMesh().material.emissiveIntensity = 0.1; }, 300);
+            });
+            
+            sensorLayer.on('hover', (data) => {
+                // 简单hover效果可扩展, 此处略
+            });
+            
+            // UI按钮交互
+            document.getElementById('locate-layer').addEventListener('click', () => {
+                sensorLayer.locateLayer(camera, controls, 1000, 1.3);
+            });
+            document.getElementById('random-update').addEventListener('click', () => {
+                // 随机更新所有传感器的AQI
+                sensorLayer.updateAllGraphics((graphic) => {
+                    const newAqi = Math.floor(Math.random() * 260);
+                    graphic.updateProperty('aqi', newAqi);
+                });
+                document.getElementById('style-indicator').innerText = '已随机更新数据';
+                setTimeout(() => document.getElementById('style-indicator').innerText = '动态颜色(空气质量)', 1500);
+            });
+            let editModeActive = false;
+            document.getElementById('toggle-edit').addEventListener('click', () => {
+                editModeActive = !editModeActive;
+                sensorLayer.enableEditMode(editModeActive, camera, renderer.domElement);
+                document.getElementById('toggle-edit').style.background = editModeActive ? '#ff8844' : '#00aaff';
+                document.getElementById('toggle-edit').innerText = editModeActive ? '✏️ 编辑中(点击图形)' : '✏️ 编辑模式';
+                if(editModeActive) alert('编辑模式已开启，完整拖拽逻辑需结合raycaster扩展，演示定位+样式编辑功能已可用');
+            });
+            
+            // 辅助添加星点背景效果(简单粒子)
+            const starGeometry = new THREE.BufferGeometry();
+            const starCount = 800;
+            const starPos = [];
+            for(let i=0;i<starCount;i++) {
+                starPos.push((Math.random() - 0.5) * 200);
+                starPos.push((Math.random() - 0.5) * 100);
+                starPos.push((Math.random() - 0.5) * 80 - 40);
+            }
+            starGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(starPos), 3));
+            const starMaterial = new THREE.PointsMaterial({ color: 0xffffff, size: 0.15 });
+            const stars = new THREE.Points(starGeometry, starMaterial);
+            scene.add(stars);
+            
+            // 动画循环
+            function animate() {
+                requestAnimationFrame(animate);
+                controls.update(); // 更新轨道
+                renderer.render(scene, camera);
+                labelRenderer.render(scene, camera);
+            }
+            animate();
+            
+            // 控制台输出
+            console.log('GraphicLayer 演示启动，共添加传感器数量:', sensorLayer.graphics.size);
+        }
+        
+        init().catch(console.error);
+    </script>
+</body>
+</html>
